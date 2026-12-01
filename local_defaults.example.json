@@ -1,0 +1,19 @@
+{
+  "_info": "Skopírujte ako local_defaults.json a vyplňte. Súbor local_defaults.json je v .gitignore – obsahuje token e-shopu a údaje firmy. build.bat ho vloží do PohodaSync.exe ako predvolené nastavenia.",
+  "pohoda": {
+    "exe": "C:\\Program Files (x86)\\STORMWARE\\POHODA SK\\Pohoda.exe",
+    "user": "Admin",
+    "password": "",
+    "ico": "12345678",
+    "database": "12345678_2026.mdb"
+  },
+  "eshop": {
+    "base_url": "https://www.vas-eshop.sk",
+    "orders_endpoint": "index.php?route=pohoda/orders/latest&token=VAS_TAJNY_TOKEN",
+    "verify_ssl": true
+  },
+  "stock": {
+    "enabled": false,
+    "url": "https://www.vas-eshop.sk/cesta-k-skriptu-na-zasoby.php"
+  }
+}

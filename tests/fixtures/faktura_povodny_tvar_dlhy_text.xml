@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<data:dataPack
+  xmlns:data="http://www.stormware.cz/schema/version_2/data.xsd"
+  xmlns:inv="http://www.stormware.cz/schema/version_2/invoice.xsd"
+  xmlns:typ="http://www.stormware.cz/schema/version_2/type.xsd"
+  note="Faktúra z objednávky OBJ-2026-1001" id="FA-OBJ-2026-1001" ico="12345678" application="POHODA-Import"
+  version="2.0">
+  <data:dataPackItem id="FA-OBJ-2026-1001" version="2.0">
+    <inv:invoice version="2.0">
+      <inv:invoiceHeader>
+        <inv:invoiceType>issuedInvoice</inv:invoiceType>
+        <inv:numberOrder>OBJ-2026-1001</inv:numberOrder>
+        <inv:dateOrder>2026-01-15</inv:dateOrder>
+        <inv:text>Faktúra z objednávky OBJ-2026-1001</inv:text>
+        <inv:date>2026-01-15</inv:date>
+        <inv:dateTax>2026-01-15</inv:dateTax>
+        <inv:dateAccounting>2026-01-15</inv:dateAccounting>
+        <inv:paymentType>
+          <typ:ids>Dobierka</typ:ids>
+        </inv:paymentType>
+        <inv:partnerIdentity>
+          <typ:address>
+            <typ:company></typ:company>
+            <typ:name>Jana  Testovacia</typ:name>
+            <typ:street>Hlavná  1</typ:street>
+            <typ:city>Bratislava </typ:city>
+            <typ:zip>81101</typ:zip>
+            <typ:email>jana@example.com</typ:email>
+            <typ:phone>0900000000</typ:phone>
+          </typ:address>
+        </inv:partnerIdentity>
+      </inv:invoiceHeader>
+      <inv:invoiceDetail>
+        <inv:invoiceItem>
+          <inv:text>#10001 Testovacia položka s veľmi dlhým názvom, ktorý presahuje limit POHODY deväťdesiat znakov</inv:text>
+          <inv:quantity>1</inv:quantity>
+          <inv:unit>ks</inv:unit>
+          <inv:rateVAT>high</inv:rateVAT>
+          <inv:homeCurrency>
+            <typ:unitPrice>116.18</typ:unitPrice>
+            <typ:price>116.18</typ:price>
+            <typ:priceVAT>26.7214</typ:priceVAT>
+          </inv:homeCurrency>
+          <inv:stockItem>
+            <typ:stockItem>
+              <typ:ids>10001</typ:ids>
+            </typ:stockItem>
+          </inv:stockItem>
+        </inv:invoiceItem>
+      </inv:invoiceDetail>
+      <inv:invoiceSummary>
+        <inv:roundingDocument>none</inv:roundingDocument>
+        <inv:roundingVAT>none</inv:roundingVAT>
+      </inv:invoiceSummary>
+    </inv:invoice>
+  </data:dataPackItem>
+</data:dataPack>

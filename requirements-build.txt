@@ -1,0 +1,5 @@
+pyside6-essentials==6.12.1
+requests==2.32.5
+pyinstaller==6.22.3
+# iba pre testy (kontrola XML schémou POHODY), do .exe sa nebalí
+lxml

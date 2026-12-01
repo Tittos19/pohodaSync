@@ -1,0 +1,11 @@
+# Predvolene: textové súbory s normalizovanými koncami riadkov
+* text=auto
+
+# Dávkové súbory Windows potrebujú CRLF (inak cmd zle spracuje návestia / goto)
+*.bat text eol=crlf
+
+# Testovacie odpovede POHODY sú vo Windows-1250 – nemeniť ich bajty
+tests/fixtures/*.xml binary
+
+*.ico binary
+*.png binary

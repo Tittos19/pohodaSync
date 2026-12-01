@@ -1,0 +1,43 @@
+# ---------------------------------------------------------------------------
+#  Citlivé / lokálne údaje – NIKDY na GitHub
+# ---------------------------------------------------------------------------
+# predvolené nastavenia firmy (token e-shopu, IČO, adresy) – vzor je local_defaults.example.json
+local_defaults.json
+# dáta programu: nastavenia s heslom, história objednávok, denník, XML so zákazníkmi
+PohodaSync_data/
+# pracovné a chybové XML (obsahujú údaje zákazníkov)
+Request/
+Response/
+errors/
+chyby/
+praca/
+*.log
+
+# databázy a zálohy POHODY, archívy
+*.mdb
+*.ldb
+*.rar
+*.zip
+*.7z
+
+# lokálne poznámky autora
+poznamky/
+
+# ---------------------------------------------------------------------------
+#  Python / build
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+
+# ---------------------------------------------------------------------------
+#  Editory a systém
+# ---------------------------------------------------------------------------
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
