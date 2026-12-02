@@ -2,7 +2,9 @@
 
 Spustenie:  .venv\\Scripts\\python.exe -m unittest discover -s tests -v
 """
+import contextlib
 import copy
+import email
 import json
 import os
 import shutil
@@ -63,6 +65,7 @@ class FakeEshop:
         self.stock_posts = []
         self.callback_status = 200
         self.orders_status = None
+        self.stock_form_status = None  # napr. 413 – e-shop odmietne zásoby poslané ako formulár
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -91,9 +94,19 @@ class FakeEshop:
 
             def do_POST(self):  # noqa: N802
                 length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(length).decode("utf-8")
-                outer.stock_posts.append((dict(self.headers), parse_qs(body).get("xml", [""])[0], self.path))
-                self._send(200, b"OK", "text/plain")
+                raw = self.rfile.read(length)
+                ctype = self.headers.get("Content-Type", "")
+                multipart = ctype.startswith("multipart/")
+                if multipart:  # PHP ho číta rovnako ako formulár – $_POST['xml']
+                    message = email.message_from_bytes(b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + raw)
+                    fields = {part.get_param("name", header="content-disposition"):
+                              part.get_payload(decode=True).decode("utf-8") for part in message.get_payload()}
+                    xml = fields.get("xml", "")
+                else:
+                    xml = parse_qs(raw.decode("utf-8")).get("xml", [""])[0]
+                outer.stock_posts.append((dict(self.headers), xml, self.path))
+                status = outer.stock_form_status if outer.stock_form_status and not multipart else 200
+                self._send(status, b"OK", "text/plain")
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
@@ -267,9 +280,14 @@ class Env:
         bat.write_text(f'@echo off\r\n"{sys.executable}" "{HERE / "fake_pohoda.py"}" %*\r\nexit /b %ERRORLEVEL%\r\n',
                        encoding="cp1250")
         self.state_file = self.tmp / "pohoda_state.json"
+        self._clear_fake_pohoda_vars()
         os.environ["FAKE_POHODA_STATE"] = str(self.state_file)
-        for var in ("FAKE_POHODA_FAIL", "FAKE_POHODA_RC", "FAKE_POHODA_SKIP", "FAKE_POHODA_INV_NORESP"):
-            os.environ.pop(var, None)
+        # falošná POHODA zapisuje odpovede pred skončením – na chýbajúce netreba čakať 30 s
+        self._wait_patch = mock.patch.object(ps.PohodaRunner, "RESPONSE_WAIT_S", 0.3)
+        self._wait_patch.start()
+        # priečinky POHODY (Data, Log) hľadať len v dočasnom priečinku, nie v skutočnom C:\ProgramData
+        self._env_patch = mock.patch.dict(os.environ, {"PROGRAMDATA": str(self.tmp / "ProgramData")})
+        self._env_patch.start()
         settings = test_settings()
         settings["pohoda"]["exe"] = str(bat)
         settings["pohoda"]["password"] = "tajne heslo"
@@ -283,7 +301,15 @@ class Env:
     def pohoda_state(self):
         return json.loads(self.state_file.read_text("utf-8")) if self.state_file.exists() else {}
 
+    @staticmethod
+    def _clear_fake_pohoda_vars():
+        for var in [v for v in os.environ if v.startswith("FAKE_POHODA_")]:
+            os.environ.pop(var, None)
+
     def close(self):
+        self._wait_patch.stop()
+        self._env_patch.stop()
+        self._clear_fake_pohoda_vars()  # ani po neúspešnom teste nesmú ovplyvniť ďalšie
         self.eshop.stop()
         self.core.history._db.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -303,6 +329,10 @@ class SchemaTests(unittest.TestCase):
             self.assert_valid(ps.build_order_xml(order, settings), f"objednávka {order.number}")
             self.assert_valid(ps.build_invoice_xml(order, settings), f"faktúra {order.number}")
         self.assert_valid(ps.build_stock_request_xml(settings), "export zásob")
+        settings["stock"]["only_internet"] = True
+        internet = ps.build_stock_request_xml(settings)
+        self.assertIn("<ftr:internet>true</ftr:internet>", internet)
+        self.assert_valid(internet, "export zásob – len Internet")
 
     def test_overlong_customer_fields_are_clipped_to_schema_limits(self):
         raw = second_order()
@@ -350,6 +380,63 @@ class DefaultsTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class PohodaDirsTests(unittest.TestCase):
+    """Kde má Pohoda.exe dáta a logy – podľa PhDir.ini vedľa neho."""
+
+    PHDIR = '[Dirs]\r\n; komentár\r\nAll={all}\r\nData={data}\r\nBackup=\r\nLog={log}\r\n'
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patch = mock.patch.dict(os.environ, {"PROGRAMDATA": str(self.tmp / "ProgramData")})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def install(self, folder, all_="", data="", log=""):
+        exe = self.tmp / folder / "Pohoda.exe"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"MZ")
+        (exe.parent / "PhDir.ini").write_bytes(self.PHDIR.format(all=all_, data=data, log=log).encode("cp1250"))
+        return exe
+
+    def test_empty_all_means_program_folder(self):
+        """2. PC: C:\\PohodaSK\\Pohoda.exe, dáta v C:\\PohodaSK\\Data, logy v C:\\PohodaSK\\Log."""
+        exe = self.install("PohodaSK")
+        (exe.parent / "Data").mkdir()
+        (exe.parent / "Data" / "12345678_2025.mdb").write_bytes(b"")
+        (exe.parent / "Log").mkdir()
+        self.assertEqual(ps.detect_databases(exe), ["12345678_2025.mdb"])
+        self.assertEqual(ps.pohoda_log_dirs(exe), [exe.parent / "Log"])
+
+    def test_explicit_and_relative_paths(self):
+        exe = self.install("Program", all_=f'"{self.tmp / "Spolocne"}\\"', log="Logy")
+        (self.tmp / "Spolocne" / "Data").mkdir(parents=True)
+        (self.tmp / "Spolocne" / "Data" / "12345678_2026.mdb").write_bytes(b"")
+        (exe.parent / "Logy").mkdir()
+        self.assertEqual(ps.detect_databases(exe), ["12345678_2026.mdb"])
+        self.assertEqual(ps.pohoda_log_dirs(exe), [exe.parent / "Logy"])     # Log= relatívne k programu
+
+    def test_data_of_another_installation_do_not_count(self):
+        """2. PC: Pohoda.exe v Program Files ukazuje do ProgramData – databáza druhej inštalácie tam nie je."""
+        other = self.tmp / "ProgramData" / "STORMWARE" / "POHODA SK"
+        (other / "Data").mkdir(parents=True)
+        exe = self.install("ProgramFiles", all_=f'"{other}\\"')
+        side = self.install("PohodaSK")
+        (side.parent / "Data").mkdir()
+        (side.parent / "Data" / "12345678_2025.mdb").write_bytes(b"")
+        self.assertEqual(ps.detect_databases(exe), [])
+        self.assertEqual(ps.detect_databases(side), ["12345678_2025.mdb"])
+
+    def test_without_phdir_falls_back_to_program_data(self):
+        exe = self.tmp / "Iny" / "Pohoda.exe"
+        exe.parent.mkdir()
+        default = self.tmp / "ProgramData" / "STORMWARE" / "POHODA SK" / "Data"
+        default.mkdir(parents=True)
+        (default / "12345678_2024.mdb").write_bytes(b"")
+        (default / "pohodasys.mdb").write_bytes(b"")                             # systémová – nie je jednotka
+        self.assertEqual(ps.detect_databases(exe), ["12345678_2024.mdb"])
+
+
 class XmlContentTests(unittest.TestCase):
     def test_values_and_mapping(self):
         order = ps.normalize_order(second_order())
@@ -394,9 +481,17 @@ class ResponseTests(unittest.TestCase):
 class EndToEndTests(unittest.TestCase):
     def setUp(self):
         self.env = Env()
+        self.addCleanup(self.env.close)
 
-    def tearDown(self):
-        self.env.close()
+    @contextlib.contextmanager
+    def expect_log(self, fragment):
+        """Zámerne vyvolané varovanie/chyba: overí ho a nepustí ho do výstupu testov.
+
+        Neočakávané varovania ostávajú viditeľné (logging.lastResort ich vypíše na stderr).
+        """
+        with self.assertLogs(ps.log, "WARNING") as logs:
+            yield
+        self.assertIn(fragment, "\n".join(logs.output))
 
     def test_import_then_rerun_does_not_duplicate_invoices(self):
         env = self.env
@@ -411,6 +506,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(calls[1]["files"], ["FA-OBJ-2026-1001.xml", "FA-OBJ-2026-1002.xml"])  # bez OBJ
         self.assertEqual(calls[0]["password"], "tajne heslo")
         self.assertEqual(calls[0]["database"], "12345678_2026.mdb")
+        self.assertEqual(calls[0]["format_output"], "1")      # odpovede k dokladom ostávajú čitateľné
         row = env.core.history.get_order("1001")
         self.assertEqual(row["status"], ps.STATUS_DONE)
         self.assertEqual(row["invoice_number"], "26000001")
@@ -439,8 +535,9 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(env.eshop.callbacks, [])
 
         # test: vložiť znova aj s existujúcou faktúrou → objednávka „už existuje“, vznikne ďalšia faktúra
-        summary = env.core.execute("orders_import", {"orders": [ps.SAMPLE_ORDER], "confirm": False,
-                                                     "reimport": True})
+        with self.expect_log("na požiadanie vytváram ďalšiu"):
+            summary = env.core.execute("orders_import", {"orders": [ps.SAMPLE_ORDER], "confirm": False,
+                                                         "reimport": True})
         self.assertEqual((summary.invoiced, summary.failed), (1, 0), summary.errors)
         self.assertEqual(len(env.pohoda_state["invoices"]["OBJ-2026-1001"]), 2)
 
@@ -461,7 +558,8 @@ class EndToEndTests(unittest.TestCase):
     def test_duplicate_order_in_one_batch_is_processed_once(self):
         env = self.env
         env.eshop.orders = [ps.SAMPLE_ORDER, ps.SAMPLE_ORDER]
-        summary = env.core.execute("orders_auto")
+        with self.expect_log("je v dávke viackrát"):
+            summary = env.core.execute("orders_auto")
         self.assertEqual((summary.fetched, summary.invoiced), (1, 1))
         self.assertEqual(len(env.pohoda_state["invoices"]["OBJ-2026-1001"]), 1)
 
@@ -469,7 +567,8 @@ class EndToEndTests(unittest.TestCase):
         env = self.env
         os.environ["FAKE_POHODA_FAIL"] = "OBJ-2026-1002"
         env.eshop.orders = [ps.SAMPLE_ORDER, second_order()]
-        summary = env.core.execute("orders_auto")
+        with self.expect_log("Faktúra OBJ-2026-1002 zlyhala"):
+            summary = env.core.execute("orders_auto")
         self.assertEqual((summary.invoiced, summary.failed), (1, 1))
         self.assertEqual([c[0] for c in env.eshop.callbacks], ["1001"])   # úspešná potvrdená aj tak
         self.assertEqual(env.core.history.get_order("1002")["status"], ps.STATUS_ERROR)
@@ -487,7 +586,8 @@ class EndToEndTests(unittest.TestCase):
         env = self.env
         env.eshop.callback_status = 500
         env.eshop.orders = [ps.SAMPLE_ORDER]
-        summary = env.core.execute("orders_auto")
+        with self.expect_log("HTTP 500"):
+            summary = env.core.execute("orders_auto")
         self.assertEqual((summary.invoiced, summary.unconfirmed), (1, 1))
         self.assertEqual(env.core.history.get_order("1001")["status"], ps.STATUS_UNCONFIRMED)
         env.eshop.callback_status = 200
@@ -501,7 +601,8 @@ class EndToEndTests(unittest.TestCase):
         os.environ["FAKE_POHODA_RC"] = "-6"
         os.environ["FAKE_POHODA_SKIP"] = "1"
         env.eshop.orders = [ps.SAMPLE_ORDER]
-        summary = env.core.execute("orders_auto")
+        with self.expect_log("kódom -6"):
+            summary = env.core.execute("orders_auto")
         self.assertEqual(summary.failed, 1)
         self.assertIn("kódom -6", summary.errors[0])
         self.assertIn("zatvorte ju", summary.errors[0])
@@ -513,7 +614,8 @@ class EndToEndTests(unittest.TestCase):
         os.environ["FAKE_POHODA_RC"] = "1"
         os.environ["FAKE_POHODA_INV_NORESP"] = "OBJ-2026-1002"
         env.eshop.orders = [ps.SAMPLE_ORDER, second_order()]
-        summary = env.core.execute("orders_auto")
+        with self.expect_log("stihla vytvoriť 1 z 2 odpovedí"):
+            summary = env.core.execute("orders_auto")
         self.assertEqual((summary.invoiced, summary.failed), (1, 1), summary.errors)
         self.assertIn("OBJ-2026-1002", summary.errors[0])
         self.assertIn("kódom 1", summary.errors[0])
@@ -543,6 +645,48 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("token=***", str(ctx.exception))
         self.assertNotIn("TESTTOKEN", "\n".join(logs.output))
 
+    def test_pohoda_error_from_its_log_folder_is_shown(self):
+        """2. PC: POHODA skončila s kódom 0 bez odpovede, dôvod zapísala do ProgramData\\…\\Log."""
+        env = self.env
+        log_dir = env.tmp / "ProgramData" / "STORMWARE" / "POHODA SK" / "Log"
+        (log_dir.parent / "Data").mkdir(parents=True)
+        log_dir.mkdir()
+        (log_dir / "_BatchPh_tmp_1.log").write_bytes(    # stará chyba – nesmie sa ukázať
+            "#_BatchPh_tmp_1, 2024-12-23 15:07:10, , , x@PC, [], , 3 - Error\r\nPlatnosť skončila 2024\r\n"
+            .encode("cp1250"))
+        os.environ["FAKE_POHODA_LOG_DIR"] = str(log_dir)
+        os.environ["FAKE_POHODA_GLOBAL_ERROR"] = "K spracovaniu je potrebné najskôr vykonať prevod účtovnej jednotky."
+
+        with self.assertRaises(ps.PohodaError) as ctx:  # v aplikácii ho zaloguje a zobrazí JobRunner
+            env.core.execute("stock_test")
+        message = str(ctx.exception)
+        self.assertIn("POHODA požiadavky nespracovala: K spracovaniu je potrebné najskôr vykonať prevod", message)
+        self.assertIn("Otvorte túto účtovnú jednotku v POHODE", message)          # rada, čo s tým
+        self.assertNotIn("2024", message)
+        self.assertEqual(message.count("prevod účtovnej jednotky."), 1)          # xml_err aj .log → raz
+
+        env.eshop.orders = [ps.SAMPLE_ORDER]
+        with self.expect_log("prevod účtovnej jednotky"):
+            summary = env.core.execute("orders_auto")
+        self.assertEqual(summary.failed, 1)
+        self.assertIn("prevod účtovnej jednotky", summary.errors[0])
+        self.assertEqual(env.eshop.callbacks, [])
+
+    def test_path_with_diacritics_is_reported(self):
+        """Na inom PC bol program v „C:\\PohodaSK\\Nový priečinok“ – POHODA skončila s kódom 0 bez odpovede."""
+        self.assertEqual(ps.path_warning(Path(r"C:\PohodaSync\PohodaSync_data")), "")
+        self.assertEqual(ps.path_diacritics(Path(r"C:\PohodaSK\Nový priečinok")), "ýč")
+        paths = ps.Paths(self.env.tmp / "Nový priečinok" / "PohodaSync_data")
+        with self.expect_log("obsahuje diakritiku (ýč)"):
+            core = ps.AppCore(paths)
+        self.addCleanup(core.history._db.close)
+        core.update_settings(self.env.core.snapshot())
+        os.environ["FAKE_POHODA_SKIP"] = "1"                          # POHODA nič nezapíše, skončí s kódom 0
+        with self.expect_log("diakritiku"), self.assertRaises(ps.PohodaError) as ctx:
+            core.execute("stock_test")
+        self.assertIn("Možná príčina: cesta k dátam programu obsahuje diakritiku", str(ctx.exception))
+        self.assertIn(r"C:\PohodaSync", str(ctx.exception))
+
     def test_stock_sync_sends_pohoda_export(self):
         env = self.env
         result = env.core.execute("stock_sync")
@@ -555,6 +699,86 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("Testovacia položka – žltý kôň", xml_text)          # diakritika prežila
         self.assertTrue(env.paths.last_stock_export.exists())
         self.assertEqual(env.core.history.last_stock_run()["items"], 3)
+        # bez formátovania ako pôvodný program – formátovaný export e-shop pre veľkosť neprijal
+        self.assertEqual(env.pohoda_state["calls"][-1]["format_output"], "0")
+
+    def test_stock_upload_falls_back_to_multipart(self):
+        """2. PC: e-shop prestal prijímať veľký formulár – druhý pokus ide ako menší multipart."""
+        env = self.env
+        env.eshop.stock_form_status = 413
+        with self.expect_log("Skúšam menší formát multipart"):
+            result = env.core.execute("stock_sync")
+        self.assertTrue(result.ok)
+        (form_headers, _, _), (multi_headers, xml, _) = env.eshop.stock_posts
+        self.assertIn("x-www-form-urlencoded", form_headers["Content-Type"])
+        self.assertIn("multipart/form-data", multi_headers["Content-Type"])
+        self.assertIn("Chrome/58", multi_headers["User-Agent"])                  # hlavičky ako pôvodne
+        self.assertIn("Testovacia položka – žltý kôň", xml)                       # obsah bez zmeny
+
+        env.eshop.stock_posts.clear()
+        env.eshop.stock_form_status = None
+        real_post = ps.requests.post
+        calls = []
+
+        def interrupted_first(*args, **kwargs):  # presne chyba z 2. PC
+            calls.append(kwargs.get("files") is not None)
+            if len(calls) == 1:
+                raise ps.requests.ConnectionError(
+                    "('Connection aborted.', TimeoutError('The write operation timed out'))")
+            return real_post(*args, **kwargs)
+
+        with mock.patch.object(ps.requests, "post", side_effect=interrupted_first), \
+                self.expect_log("write operation timed out"):
+            self.assertTrue(env.core.execute("stock_sync").ok)
+        self.assertEqual(calls, [False, True])
+        self.assertEqual(len(env.eshop.stock_posts), 1)
+
+    def test_stock_request_options(self):
+        env = self.env
+        settings = env.core.snapshot()
+        settings["stock"]["only_internet"] = True
+        env.core.update_settings(settings)
+        env.core.execute("stock_test")
+        self.assertEqual(env.pohoda_state["calls"][-1]["files"], ["zasoby.xml"])
+
+        custom = env.tmp / "povodna_zasoby.xml"                                   # ako zasoby.xml starého programu
+        custom.write_bytes(ps.build_stock_request_xml(test_settings()).replace("UTF-8", "Windows-1250")
+                           .replace("Export zásob pre e-shop", "Pôvodná požiadavka").encode("cp1250"))
+        settings["stock"]["request_file"] = str(custom)
+        env.core.update_settings(settings)
+        with self.assertLogs(ps.log, "INFO") as logs:
+            result = env.core.execute("stock_test")
+        self.assertEqual(result.items, 3)
+        self.assertIn("vlastná požiadavka", "\n".join(logs.output))
+        self.assertFalse(env.paths.jobs.exists() and any(env.paths.jobs.iterdir()))
+
+        settings["stock"]["request_file"] = str(env.tmp / "neexistuje.xml")
+        env.core.update_settings(settings)
+        with self.assertRaises(ps.PohodaError) as ctx:
+            env.core.execute("stock_test")
+        self.assertIn("Vlastnú požiadavku", str(ctx.exception))
+
+    def test_wrong_pohoda_installation_is_detected(self):
+        """2. PC: vybraný Pohoda.exe z Program Files, ostrá POHODA s dátami je v C:\\PohodaSK."""
+        env = self.env
+        unused = env.tmp / "ProgramData" / "STORMWARE" / "POHODA SK"
+        (unused / "Data").mkdir(parents=True)
+        (env.tmp / "PhDir.ini").write_bytes(f'[Dirs]\r\nAll="{unused}\\"\r\n'.encode("cp1250"))  # vedľa Pohoda.bat
+        drive = env.tmp / "disk"
+        real = drive / "PohodaSK" / "Pohoda.exe"
+        (real.parent / "Data").mkdir(parents=True)
+        real.write_bytes(b"MZ")
+        (real.parent / "PhDir.ini").write_bytes(b"[Dirs]\r\nAll=\r\n")
+        (real.parent / "Data" / "12345678_2026.mdb").write_bytes(b"")
+        os.environ["FAKE_POHODA_SKIP"] = "1"                                      # POHODA nespraví nič, kód 0
+        with mock.patch.dict(os.environ, {"SystemDrive": str(drive), "ProgramFiles": str(env.tmp / "pf"),
+                                          "ProgramFiles(x86)": str(env.tmp / "pf86")}):
+            self.assertEqual(ps.find_pohoda_installations(), [real])
+            with self.assertRaises(ps.PohodaError) as ctx:
+                env.core.execute("stock_test")
+        message = str(ctx.exception)
+        self.assertIn("Databáza 12345678_2026.mdb sa nenašla v dátach tohto Pohoda.exe", message)
+        self.assertIn(f"Databáza je v inštalácii {real}", message)
 
     def test_stock_test_mode_does_not_upload(self):
         env = self.env
@@ -586,19 +810,22 @@ class GuiTests(unittest.TestCase):
         cls.app.setStyleSheet(ps.build_stylesheet())
 
     def setUp(self):
+        # upratovanie hneď po každom kroku – aj keď MainWindow(...) zlyhá, nič nezostane viseť
         self.env = Env()
+        self.addCleanup(self.env.close)
         self.bridge = ps.LogBridge()
         self.handler = ps.QtLogHandler(self.bridge)
         ps.log.addHandler(self.handler)
+        self.addCleanup(ps.log.removeHandler, self.handler)
+        self.addCleanup(ps.log.setLevel, ps.log.level)
         ps.log.setLevel(ps.logging.INFO)  # v programe nastavuje setup_file_logging()
         self.win = ps.MainWindow(self.env.core, self.bridge, start_hidden=False)
+        self.addCleanup(self._close_window)
 
-    def tearDown(self):
-        ps.log.removeHandler(self.handler)
+    def _close_window(self):
         self.win._quitting = True
         self.win.timer.stop()
         self.win.close()
-        self.env.close()
 
     def pump(self, seconds=0.2):
         end = time.monotonic() + seconds
@@ -689,6 +916,44 @@ class GuiTests(unittest.TestCase):
         win.show_page(0)
         self.pump(0.2)
         win.grab().save(str(shots / "1_prehlad_normal.png"))
+
+    def test_stock_card_shows_latest_result(self):
+        """2. PC: po chybe o 19:13 prešiel test o 20:01, karta však ďalej ukazovala „Chyba“."""
+        win = self.win
+        os.environ["FAKE_POHODA_SKIP"] = "1"
+        win.submit("stock_test")
+        self.wait_idle()
+        self.assertIn("Chyba", win.dashboard.s_value.text())
+        self.assertTrue(win.errors["stock"])
+
+        os.environ.pop("FAKE_POHODA_SKIP")
+        with mock.patch.object(ps.QMessageBox, "information"):
+            win.submit("stock_test")
+            self.wait_idle()
+        self.assertIn("Test exportu OK", win.dashboard.s_value.text())
+        self.assertIn("vyexportovala 3 položiek", win.dashboard.s_detail.text())
+        self.assertFalse(win.errors["stock"])
+
+        win.dashboard.s_value.setText("")                                    # ako po reštarte programu
+        win._restore_last_results()
+        self.assertIn("Test exportu OK", win.dashboard.s_value.text())
+        self.assertFalse(win.errors["stock"])
+
+    def test_path_with_diacritics_warns_on_start(self):
+        paths = ps.Paths(self.env.tmp / "Nový priečinok" / "PohodaSync_data")
+        core = ps.AppCore(paths)
+        self.addCleanup(core.history._db.close)
+        core.update_settings(self.env.core.snapshot())
+        with mock.patch.object(ps.QMessageBox, "warning") as box:
+            win = ps.MainWindow(core, self.bridge, start_hidden=False)
+            self.addCleanup(win.close)
+            self.addCleanup(win.timer.stop)
+            win._quitting = True
+            self.pump(0.8)
+        self.assertIn("diakritiku", box.call_args[0][2])
+        self.assertIn("cesta obsahuje diakritiku", win.dashboard.st_data.text())
+        self.assertIn("diakritiku", win.dashboard.activity.item(0).text())
+        self.assertEqual(self.win.core.path_warning, "")                 # bežná cesta bez upozornenia
 
     def test_update_flow(self):
         win, env = self.win, self.env

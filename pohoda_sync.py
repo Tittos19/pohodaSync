@@ -48,7 +48,7 @@ import urllib3
 
 APP_NAME = "PohodaSync"
 APP_AUTHOR = "Titto"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.2"
 APP_TITLE = f"{APP_NAME} by {APP_AUTHOR}"
 APP_USER_MODEL_ID = f"{APP_AUTHOR}.{APP_NAME}"
 
@@ -75,6 +75,8 @@ GENERIC_DEFAULTS: dict = {
         "enabled": False,  # predvolene vypnuté – zapína sa v Nastaveniach
         "url": "",
         "interval_min": 60,
+        "only_internet": False,  # len zásoby s príznakom Internet (ftr:internet) – menší export
+        "request_file": "",      # vlastná požiadavka na export (napr. zasoby.xml pôvodného programu)
     },
     "orders_auto": {
         "enabled": False,
@@ -138,6 +140,9 @@ STOCK_UPLOAD_HEADERS = {
     "Accept": "application/json, text/plain, */*",
     "Content-Type": "application/x-www-form-urlencoded",
 }
+
+STOCK_SIZE_HINT = ("E-shop zrejme neprijme takú veľkú požiadavku – zmenšite export v Nastaveniach "
+                   "(len zásoby s príznakom Internet alebo vlastná požiadavka, napr. zasoby.xml pôvodného programu).")
 
 POHODA_SYSTEM_DBS = {"ciselniky", "globaldata", "psc", "phlog", "pohodasys", "sestavy", "svatky"}
 
@@ -594,17 +599,35 @@ def build_invoice_xml(order: Order, settings: dict) -> str:
 
 
 def build_stock_request_xml(settings: dict) -> str:
+    """Požiadavka na export zásob. Bez filtra = všetky zásoby; s `only_internet` len zásoby
+    s príznakom Internet (oficiálna ukážka Stormware zasoby_04_v2.0.xml)."""
     ico = xml_text(settings["pohoda"]["ico"])
+    request = ("<lStk:requestStock>\n        <ftr:filter>\n          <ftr:internet>true</ftr:internet>\n"
+               "        </ftr:filter>\n      </lStk:requestStock>"
+               if settings["stock"].get("only_internet") else "<lStk:requestStock/>")
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <dat:dataPack xmlns:dat="{NS['dat']}" xmlns:lStk="{NS['lStk']}" xmlns:ftr="{NS['ftr']}"
   id="ZASOBY" ico="{ico}" application="{APP_NAME}" version="2.0" note="Export zásob pre e-shop">
   <dat:dataPackItem id="ZASOBY" version="2.0">
     <lStk:listStockRequest version="2.0" stockVersion="2.0">
-      <lStk:requestStock/>
+      {request}
     </lStk:listStockRequest>
   </dat:dataPackItem>
 </dat:dataPack>
 """
+
+
+def stock_request_bytes(settings: dict) -> tuple[bytes, str]:
+    """(obsah požiadavky, popis do denníka). Vlastný súbor sa použije bez zmeny (aj jeho kódovanie)."""
+    custom = norm_text(settings["stock"].get("request_file"))
+    if custom:
+        path = Path(custom)
+        try:
+            return path.read_bytes(), f"vlastná požiadavka {path}"
+        except OSError as exc:
+            raise PohodaError(f"Vlastnú požiadavku na export zásob sa nepodarilo načítať ({path}): {exc}") from None
+    label = "len zásoby s príznakom Internet" if settings["stock"].get("only_internet") else "všetky zásoby"
+    return build_stock_request_xml(settings).encode("utf-8"), label
 
 
 # =============================================================================
@@ -687,32 +710,137 @@ class EshopError(RuntimeError):
     pass
 
 
-def pohoda_data_dirs(exe: Path) -> list[Path]:
-    candidates: list[Path] = []
+def pohoda_dirs(exe: Path) -> dict[str, Path]:
+    """Priečinky POHODY podľa PhDir.ini vedľa Pohoda.exe: {"all", "data", "log"}; bez PhDir.ini {}.
+
+    `All` je nadradený priečinok, z ktorého sa odvodzujú ostatné, ak nie sú zadané explicitne.
+    Prázdny `All` = priečinok s Pohoda.exe (staršie inštalácie typu C:\\PohodaSK\\Data, ...\\Log).
+    Relatívne cesty sa berú voči priečinku s Pohoda.exe.
+    """
     ini = exe.parent / "PhDir.ini"
-    if ini.exists():
-        try:
-            values = {}
-            for line in ini.read_text(encoding="cp1250", errors="replace").splitlines():
-                match = re.match(r"\s*(All|Data)\s*=\s*\"?([^\";]*)\"?", line, re.IGNORECASE)
-                if match:
-                    values[match.group(1).lower()] = match.group(2).strip()
-            if values.get("data"):
-                candidates.append(Path(values["data"]))
-            if values.get("all"):
-                candidates.append(Path(values["all"]) / "Data")
-        except OSError:
-            pass
-    program_data = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
-    candidates.append(program_data / "STORMWARE" / "POHODA SK" / "Data")
-    candidates.append(program_data / "STORMWARE" / "POHODA" / "Data")
+    values: dict[str, str] = {}
+    try:
+        for line in ini.read_text(encoding="cp1250", errors="replace").splitlines():
+            match = re.match(r'\s*(All|Data|Log)\s*=\s*"?([^";]*)"?', line, re.IGNORECASE)
+            if match:
+                values[match.group(1).lower()] = match.group(2).strip()
+    except OSError:
+        return {}
+
+    def resolve(text: str) -> Path:
+        path = Path(text)
+        return path if path.is_absolute() else exe.parent / path
+
+    root = resolve(values["all"]) if values.get("all") else exe.parent
+    return {"all": root,
+            "data": resolve(values["data"]) if values.get("data") else root / "Data",
+            "log": resolve(values["log"]) if values.get("log") else root / "Log"}
+
+
+def _existing_dirs(candidates: list[Path]) -> list[Path]:
     seen, result = set(), []
     for folder in candidates:
-        key = str(folder).lower()
+        key = str(folder).lower().rstrip("\\/")
         if key not in seen and folder.is_dir():
             seen.add(key)
             result.append(folder)
     return result
+
+
+def pohoda_data_dirs(exe: Path) -> list[Path]:
+    """Kde má tento Pohoda.exe databázy. PhDir.ini je záväzný – nehľadá sa inde, inak by sa databáza
+    „našla“ aj v dátach inej inštalácie POHODY, s ktorou tento Pohoda.exe nepracuje."""
+    dirs = pohoda_dirs(exe)
+    if dirs:
+        return _existing_dirs([dirs["data"]])
+    program_data = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+    return _existing_dirs([exe.parent / "Data", program_data / "STORMWARE" / "POHODA SK" / "Data",
+                           program_data / "STORMWARE" / "POHODA" / "Data"])
+
+
+PATH_HINT = ("Presuňte PohodaSync.exe spolu s priečinkom PohodaSync_data do priečinka bez diakritiky, "
+             "napr. C:\\PohodaSync.")
+
+
+def path_diacritics(path: Path) -> str:
+    """Znaky mimo ASCII (diakritika) v ceste – napr. „ýč“ pre „Nový priečinok“."""
+    return "".join(sorted({ch for ch in str(path) if ord(ch) > 127}))
+
+
+def path_warning(path: Path) -> str:
+    """Upozornenie na cestu, ktorú POHODA dostane v konfigurácii XML a s ktorou nemusí fungovať.
+
+    Prejaví sa tak, že POHODA skončí s kódom 0, ale nevytvorí žiadnu odpoveď (nenájde požiadavky).
+    """
+    chars = path_diacritics(path)
+    if not chars:
+        return ""
+    return (f"Cesta k dátam programu obsahuje diakritiku ({chars}):\n{path}\n\n"
+            f"POHODA s takou cestou nemusí fungovať. {PATH_HINT}")
+
+
+def missing_response_hint(work_dir: Path) -> str:
+    """Doplnok k hláseniu, keď POHODA nevytvorila odpoveď a do svojho priečinka Log nič nezapísala."""
+    chars = path_diacritics(work_dir)
+    return f" Možná príčina: cesta k dátam programu obsahuje diakritiku ({chars}). {PATH_HINT}" if chars else ""
+
+
+# Keď POHODA nevie spracovať požiadavky ako celok (potrebný prevod účtovnej jednotky, vypršaná
+# licencia…), skončí s kódom 0, do response_dir nezapíše nič a chybu uloží do svojho priečinka Log:
+# xml_err.xml (responsePack s note) alebo _BatchPh_tmp_<pid>.log / Batch.log (záznam „3 - Error“).
+_POHODA_LOG_HEADER = re.compile(r"^#[^,]*, (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),.*, (\d) - \w+\s*$")
+POHODA_ERROR_HINTS = {
+    "prevod účtovnej jednotky": "Otvorte túto účtovnú jednotku v POHODE a potvrďte prevod (býva potrebný "
+                                "po aktualizácii POHODY), potom ju zatvorte a skúste to znova.",
+    "platnosť tejto verzie": "Licencia POHODY na tomto počítači vypršala – treba ju predĺžiť alebo aktivovať.",
+}
+
+
+def pohoda_log_dirs(exe: Path) -> list[Path]:
+    """Priečinok Log POHODY: podľa PhDir.ini, inak vedľa priečinka Data (…\\POHODA SK\\Log)."""
+    dirs = pohoda_dirs(exe)
+    if dirs:
+        return _existing_dirs([dirs["log"]])
+    return _existing_dirs([folder.parent / "Log" for folder in pohoda_data_dirs(exe)])
+
+
+def _log_entry_errors(text: str, since: datetime) -> list[str]:
+    errors, current = [], None
+    for line in text.splitlines():
+        match = _POHODA_LOG_HEADER.match(line)
+        if match:
+            current = None
+            try:
+                stamp = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                continue
+            if stamp >= since and int(match.group(2)) <= 4:  # 1–4 chyby a varovania, 6 = informácia
+                current = []
+                errors.append(current)
+        elif current is not None and line.strip() and not line.startswith("---"):
+            current.append(line.strip())
+    return [norm_text(" ".join(lines)) for lines in errors if lines]
+
+
+def pohoda_logged_error(exe: Path, since: datetime) -> str:
+    """Chyba, ktorú POHODA od `since` zapísala do svojho priečinka Log, s radou, čo s ňou. Inak ''."""
+    since = since - timedelta(seconds=2)
+    found: list[str] = []
+    for folder in pohoda_log_dirs(exe):
+        for path in [folder / "xml_err.xml", folder / "Batch.log", *sorted(folder.glob("_BatchPh_tmp_*.log"))]:
+            try:
+                if not path.is_file() or datetime.fromtimestamp(path.stat().st_mtime) < since:
+                    continue
+                if path.suffix.lower() == ".xml":
+                    result = parse_response(path)
+                    found += [result.pack_note] + [item.message for item in result.items]
+                else:
+                    found += _log_entry_errors(read_pohoda_text(path), since)
+            except (OSError, ET.ParseError):
+                continue
+    message = " ".join(dict.fromkeys(m for m in found if m))  # bez opakovaní, v poradí výskytu
+    hints = [hint for key, hint in POHODA_ERROR_HINTS.items() if key in message.lower()]
+    return " ".join([message, *hints]).strip()
 
 
 def detect_databases(exe: Path) -> list[str]:
@@ -726,31 +854,103 @@ def detect_databases(exe: Path) -> list[str]:
     return found
 
 
+_SKIP_TOP_DIRS = {"windows", "users", "programdata", "$recycle.bin", "system volume information",
+                  "recovery", "perflogs", "$windows.~bt", "$windows.~ws"}
+
+
+def _subdirs(folder: Path) -> list[Path]:
+    try:
+        return [p for p in folder.iterdir() if p.is_dir()]
+    except OSError:
+        return []
+
+
+def find_pohoda_installations() -> list[Path]:
+    """Pohoda.exe v Program Files\\STORMWARE\\* a do dvoch úrovní na systémovom disku (napr. C:\\PohodaSK).
+
+    Na jednom PC môžu byť dve inštalácie s rôznymi dátami (2. PC: Program Files aj C:\\PohodaSK).
+    """
+    found: list[Path] = []
+    for env, default in (("ProgramFiles(x86)", r"C:\Program Files (x86)"), ("ProgramFiles", r"C:\Program Files")):
+        found += [folder / "Pohoda.exe" for folder in _subdirs(Path(os.environ.get(env, default)) / "STORMWARE")]
+    drive = Path(os.environ.get("SystemDrive", "C:") + "\\")
+    for top in _subdirs(drive):
+        if top.name.lower() in _SKIP_TOP_DIRS or top.name.lower().startswith("program files"):
+            continue
+        found += [top / "Pohoda.exe"] + [sub / "Pohoda.exe" for sub in _subdirs(top)]
+    seen, result = set(), []
+    for exe in found:
+        key = str(exe).lower()
+        if key not in seen and exe.is_file():
+            seen.add(key)
+            result.append(exe)
+    return result
+
+
+def installations_with_database(database: str, exclude: Path | None = None) -> list[Path]:
+    """Ostatné inštalácie POHODY, v ktorých dátach je databáza `database`."""
+    skip = str(exclude).lower() if exclude else ""
+    return [exe for exe in find_pohoda_installations()
+            if str(exe).lower() != skip and database.lower() in (d.lower() for d in detect_databases(exe))]
+
+
+def wrong_exe_hint(exe: Path, database: str) -> str:
+    """Rada, ak databáza nie je v dátach zvoleného Pohoda.exe (2. PC: dve inštalácie POHODY). Inak ''."""
+    data_dirs = pohoda_data_dirs(exe)
+    known = [d.lower() for d in detect_databases(exe)]
+    if not data_dirs or not database or database.lower() in known:
+        return ""
+    if not known and not pohoda_dirs(exe):  # bez PhDir.ini a bez jednotiek nevieme isto, kde má POHODA dáta
+        return ""
+    others = installations_with_database(database, exclude=exe)
+    where = (f" Databáza je v inštalácii {others[0]} – vyberte tento Pohoda.exe v Nastaveniach."
+             if others else " Vyberte v Nastaveniach Pohoda.exe, ktorý používate (cesta z ikony POHODY).")
+    return (f"Databáza {database} sa nenašla v dátach tohto Pohoda.exe ({data_dirs[0]}). "
+            f"Pravdepodobne je vybraná iná inštalácia POHODY.{where}")
+
+
 class PohodaRunner:
     """Spustí `Pohoda.exe /XML` nad priečinkom s požiadavkami a počká na odpovede."""
+
+    RESPONSE_WAIT_S = 30  # ako dlho po skončení POHODY ešte čakať na súbory s odpoveďami
 
     RC_HINTS = {
         -6: ("POHODA sa nevedela pripojiť k databáze. Najčastejšie je účtovná jednotka "
              "otvorená v POHODE (zatvorte ju), alebo nesedí meno, heslo či názov databázy."),
+        # chyby prípravy dávky podľa dokumentácie Stormware (XML – spracovanie z príkazového riadku)
+        551: "POHODA nenašla konfiguračný súbor (INI).",
+        553: "POHODA nevedela otvoriť databázu – skontrolujte jej názov a či patrí k vybranému Pohoda.exe.",
+        554: "POHODA nevedela prihlásiť používateľa – skontrolujte meno a heslo v Nastaveniach.",
+        555: "Používateľ v POHODE nemá právo na XML import (Dátová komunikácia).",
+        557: "Vypršal čas na aktiváciu POHODY – aktivujte licenciu.",
     }
 
     def __init__(self, settings: dict, logger: logging.Logger = log):
         self.cfg = settings["pohoda"]
         self.log = logger
 
-    def run(self, work_dir: Path, expected: list[str]) -> None:
+    def run(self, work_dir: Path, expected: list[str], compact_output: bool = False) -> None:
+        """compact_output – odpoveď bez odsadenia (format_output = 0) ako pôvodný program na zásoby.
+
+        Export zásob sa posiela na e-shop ako formulár, kde sa každý prázdny znak kóduje na 3 znaky:
+        formátovaný export niekoľkých tisíc položiek mal vyše 13 MB a e-shop ho neprijal (write
+        timeout), bez formátovania má o tretinu menej.
+        """
         exe = Path(self.cfg["exe"])
         if not exe.is_file():
             raise PohodaError(f"Pohoda.exe sa nenašla: {exe}. Opravte cestu v Nastaveniach.")
         database = norm_text(self.cfg.get("database"))
         if not database:
             raise PohodaError("V Nastaveniach nie je zadaná databáza POHODY.")
+        warning = path_warning(work_dir)
+        if warning:
+            self.log.warning(warning)
         req_dir, resp_dir = work_dir / "Request", work_dir / "Response"
         req_dir.mkdir(parents=True, exist_ok=True)
         resp_dir.mkdir(parents=True, exist_ok=True)
         ini = work_dir / "pohoda_xml.ini"
         ini_text = (f"[XML]\ninput_dir = {req_dir}\nresponse_dir = {resp_dir}\n"
-                    f"database = {database}\ncheck_duplicity = 0\nformat_output = 1\n")
+                    f"database = {database}\ncheck_duplicity = 0\nformat_output = {0 if compact_output else 1}\n")
         try:
             ini.write_bytes(ini_text.encode("cp1250"))
         except UnicodeEncodeError:
@@ -761,6 +961,7 @@ class PohodaRunner:
         self.log.info("Spúšťam POHODU (/XML, používateľ %s, databáza %s)…", user or "—", database)
         timeout = max(1, int(self.cfg.get("timeout_min") or 15)) * 60
         started = time.monotonic()
+        started_at = datetime.now()
         try:
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -777,11 +978,19 @@ class PohodaRunner:
                 self.log.info("POHODA %s: %s", label, text[:500])
         self.log.info("POHODA skončila za %.1f s (kód %s).", time.monotonic() - started, rc)
 
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + self.RESPONSE_WAIT_S
         missing = [name for name in expected if not (resp_dir / name).exists()]
         while missing and time.monotonic() < deadline:
             time.sleep(0.5)
             missing = [name for name in expected if not (resp_dir / name).exists()]
+        if missing:
+            logged = pohoda_logged_error(exe, started_at)
+            if logged:
+                raise PohodaError(f"POHODA požiadavky nespracovala: {logged}")
+        if missing and len(missing) == len(expected):  # nespravila nič – je to vôbec správna POHODA?
+            wrong = wrong_exe_hint(exe, database)
+            if wrong:
+                raise PohodaError(f"POHODA nevytvorila žiadnu odpoveď. {wrong}")
         if rc != 0:
             hint = self.RC_HINTS.get(rc, "")
             if missing:
@@ -852,14 +1061,43 @@ class EshopClient:
         self.log.warning("Potvrdenie objednávky %s e-shopu zlyhalo: HTTP %s", order_id, resp.status_code)
         return False
 
+    STOCK_TIMEOUT = (20, 300)  # (spojenie, čítanie/zápis) – veľký export na pomalšej linke
+
     def upload_stock(self, xml_text: str) -> None:
+        """POST poľa `xml` ako formulár – rovnako ako pôvodný program na zásoby.
+
+        Ak e-shop prenos preruší (napr. „write operation timed out“) alebo ho odmietne pre veľkosť
+        (413), skúsi sa raz multipart/form-data: PHP ho číta rovnako ($_POST['xml']), ale obsah sa
+        nekóduje (%XX), takže je asi o 30 % menší. Neúplný prvý pokus e-shop nespracoval.
+        """
         if not self.stock_url:
             raise EshopError("V Nastaveniach chýba adresa e-shopu pre zásoby.")
+        body = urlencode({"xml": xml_text}).encode("ascii")
+        self.log.info("Posielam zásoby na e-shop (formulár, %.1f MB)…", len(body) / 1_000_000)
+        problem = ""
         try:
-            resp = requests.post(self.stock_url, headers=STOCK_UPLOAD_HEADERS, data={"xml": xml_text},
-                                 timeout=max(60, self.timeout), verify=self.verify)
+            resp = requests.post(self.stock_url, headers=STOCK_UPLOAD_HEADERS, data=body,
+                                 timeout=self.STOCK_TIMEOUT, verify=self.verify)
+            if resp.status_code == 413:
+                problem = "HTTP 413 – príliš veľké dáta"
+        except requests.ConnectTimeout as exc:
+            raise EshopError(f"E-shop pre zásoby nie je dostupný: {redact(exc)}") from None
+        except requests.ConnectionError as exc:
+            problem = redact(exc)
         except requests.RequestException as exc:
             raise EshopError(f"Zásoby sa nepodarilo odoslať: {redact(exc)}") from None
+        if problem:
+            self.log.warning("E-shop zásoby neprijal (%s). Skúšam menší formát multipart (%.1f MB)…",
+                             problem, len(xml_text.encode("utf-8")) / 1_000_000)
+            headers = {k: v for k, v in STOCK_UPLOAD_HEADERS.items() if k != "Content-Type"}
+            try:
+                resp = requests.post(self.stock_url, headers=headers, files={"xml": (None, xml_text)},
+                                     timeout=self.STOCK_TIMEOUT, verify=self.verify)
+            except requests.RequestException as exc:
+                raise EshopError(f"Zásoby sa nepodarilo odoslať ani v menšom formáte: {redact(exc)}. "
+                                 f"{STOCK_SIZE_HINT}") from None
+        if resp.status_code == 413:
+            raise EshopError(f"E-shop odmietol zásoby pre veľkosť (HTTP 413). {STOCK_SIZE_HINT}")
         if resp.status_code == 403:
             raise EshopError("Odoslanie zásob zablokoval firewall e-shopu (HTTP 403).")
         if resp.status_code != 200:
@@ -1122,7 +1360,8 @@ class OrderImporter:
     def _result(self, step: Path, stem: str, run_error: str = "") -> PackItemResult:
         path = step / "Response" / f"{stem}.xml"
         if not path.exists():
-            return PackItemResult(stem, "missing", False, False, run_error or "POHODA nevytvorila odpoveď.")
+            return PackItemResult(stem, "missing", False, False,
+                                  run_error or "POHODA nevytvorila odpoveď." + missing_response_hint(step))
         try:
             response = parse_response(path)
         except (ET.ParseError, OSError) as exc:
@@ -1173,12 +1412,13 @@ class StockSync:
         job = new_job_dir(self.paths, "zasoby")
         try:
             (job / "Request").mkdir(parents=True)
-            (job / "Request" / "zasoby.xml").write_text(build_stock_request_xml(self.settings), encoding="utf-8")
-            self.log.info("Exportujem zásoby z POHODY…")
-            self.pohoda.run(job, ["zasoby.xml"])
+            request, label = stock_request_bytes(self.settings)
+            (job / "Request" / "zasoby.xml").write_bytes(request)
+            self.log.info("Exportujem zásoby z POHODY (%s)…", label)
+            self.pohoda.run(job, ["zasoby.xml"], compact_output=True)
             response_path = job / "Response" / "zasoby.xml"
             if not response_path.exists():
-                raise PohodaError("POHODA nevytvorila odpoveď s exportom zásob.")
+                raise PohodaError("POHODA nevytvorila odpoveď s exportom zásob." + missing_response_hint(job))
             result = parse_response(response_path)
             item = result.first()
             if result.pack_state == "error" or item is None or not item.ok:
@@ -1214,6 +1454,9 @@ class AppCore:
         self._state_lock = threading.Lock()
         # program, ktorý sa pri aktualizácii vymení (zo zdrojového .py sa neaktualizuje)
         self.exe: Path | None = Path(sys.executable) if getattr(sys, "frozen", False) else None
+        self.path_warning = path_warning(paths.root)  # diakritika v ceste → POHODA nemusí fungovať
+        if self.path_warning:
+            log.warning(self.path_warning)
 
     def snapshot(self) -> dict:
         return copy.deepcopy(self.settings)
@@ -2047,14 +2290,26 @@ class DashboardPage(QWidget):
         database = settings["pohoda"]["database"]
         known = detect_databases(exe) if ok else []
         db_ok = database in known
+        data_dirs = pohoda_data_dirs(exe) if ok else []
+        where = ""
+        if not db_ok and database:
+            others = installations_with_database(database, exclude=exe)
+            if others:
+                where = (f"<br><span style='color:{C_ERR}'>Je v inštalácii {html.escape(str(others[0]))} – "
+                         "vyberte ju v Nastaveniach (Pohoda.exe).</span>")
         self.st_db.setText(f"<b>Databáza</b><br>{html.escape(database)} "
                            f"<span style='color:{C_OK if db_ok else C_WARN}'>"
-                           f"{'✔' if db_ok else '– nenašla sa v dátovom priečinku'}</span>")
+                           f"{'✔' if db_ok else '– nenašla sa v dátach tohto Pohoda.exe'}</span>{where}")
+        self.st_db.setToolTip("Dáta tohto Pohoda.exe: " + (", ".join(str(d) for d in data_dirs) or "nenájdené"))
         self.st_eshop.setText(f"<b>E-shop</b><br>{html.escape(settings['eshop']['base_url'])}")
         root = self.win.core.paths.root
         shown = str(root) if len(str(root)) <= 38 else "…\\" + "\\".join(root.parts[-2:])
-        self.st_data.setText(f"<b>Dáta programu</b><br><span style='color:{C_MUTED}'>{html.escape(shown)}</span>")
-        self.st_data.setToolTip(str(root))
+        warning = self.win.core.path_warning
+        problem = (f"<br><span style='color:{C_ERR}'>⚠ cesta obsahuje diakritiku – POHODA s ňou nemusí "
+                   "fungovať</span>" if warning else "")
+        self.st_data.setText(f"<b>Dáta programu</b>{problem}<br>"
+                             f"<span style='color:{C_MUTED}'>{html.escape(shown)}</span>")
+        self.st_data.setToolTip(warning or str(root))
 
 
 class OrdersPage(QWidget):
@@ -2271,6 +2526,16 @@ class SettingsPage(QWidget):
         self.stock_interval.setRange(5, 1440)
         self.stock_interval.setSuffix(" min")
         form.addRow("Interval", self.stock_interval)
+        self.stock_internet = QCheckBox("Exportovať len zásoby s príznakom Internet (menší export)")
+        form.addRow("Rozsah exportu", self.stock_internet)
+        self.stock_request = QLineEdit()
+        self.stock_request.setPlaceholderText("prázdne = požiadavka programu; napr. zasoby.xml pôvodného programu")
+        self.stock_request.setToolTip("XML požiadavka pre POHODU, ktorá sa použije namiesto vlastnej "
+                                      "(má prednosť pred voľbou Internet).")
+        request_row = QHBoxLayout()
+        request_row.addWidget(self.stock_request, 1)
+        request_row.addWidget(button("Vybrať…", None, self.browse_stock_request))
+        form.addRow("Vlastná požiadavka", request_row)
         form_root.addWidget(box)
 
         # Automatický import objednávok
@@ -2340,6 +2605,13 @@ class SettingsPage(QWidget):
             self.exe.setText(str(Path(path)))
             self.reload_databases()
 
+    def browse_stock_request(self) -> None:
+        start = self.stock_request.text() or str(Path(self.exe.text()).parent)
+        path, _ = QFileDialog.getOpenFileName(self, "Vyberte požiadavku na export zásob", start,
+                                              "XML (*.xml);;Všetky súbory (*)")
+        if path:
+            self.stock_request.setText(str(Path(path)))
+
     def reload_databases(self) -> None:
         current = self.database.currentText().strip()
         found = detect_databases(Path(self.exe.text().strip()))
@@ -2372,6 +2644,8 @@ class SettingsPage(QWidget):
         self.stock_enabled.setChecked(bool(st["enabled"]))
         self.stock_url.setText(st["url"])
         self.stock_interval.setValue(int(st["interval_min"]))
+        self.stock_internet.setChecked(bool(st.get("only_internet")))
+        self.stock_request.setText(st.get("request_file") or "")
         self.orders_auto.setChecked(bool(oa["enabled"]))
         self.orders_interval.setValue(int(oa["interval_min"]))
         self.test_mode.setChecked(bool(a.get("test_mode")))
@@ -2397,7 +2671,8 @@ class SettingsPage(QWidget):
             },
             "stock": {
                 "enabled": self.stock_enabled.isChecked(), "url": self.stock_url.text().strip(),
-                "interval_min": self.stock_interval.value(),
+                "interval_min": self.stock_interval.value(), "only_internet": self.stock_internet.isChecked(),
+                "request_file": self.stock_request.text().strip(),
             },
             "orders_auto": {"enabled": self.orders_auto.isChecked(), "interval_min": self.orders_interval.value()},
             "app": {
@@ -2420,6 +2695,8 @@ class SettingsPage(QWidget):
             problems.append("Adresa e-shopu musí začínať http:// alebo https://.")
         if data["stock"]["enabled"] and not data["stock"]["url"].lower().startswith(("http://", "https://")):
             problems.append("Adresa pre zásoby musí začínať http:// alebo https://.")
+        if data["stock"]["request_file"] and not Path(data["stock"]["request_file"]).is_file():
+            problems.append("Vlastná požiadavka na export zásob sa nenašla.")
         return problems
 
     def save(self) -> None:
@@ -2657,6 +2934,10 @@ class MainWindow(QMainWindow):
         self.tick()
         if self.core.settings["update"].get("check_on_start"):
             QTimer.singleShot(8000, lambda: self.check_updates(manual=False))
+        if self.core.path_warning:
+            self.dashboard.add_activity("Cesta k dátam programu obsahuje diakritiku – POHODA s ňou nemusí "
+                                        "fungovať (podrobnosti v Stave systému).", "error")
+            QTimer.singleShot(300, self._warn_bad_path)
 
         if start_hidden and QSystemTrayIcon.isSystemTrayAvailable():
             self.notify(APP_NAME, "Beží na pozadí. Ovládanie nájdete v systémovej lište.")
@@ -2990,19 +3271,31 @@ class MainWindow(QMainWindow):
             self.next_stock = self._next_time("stock_sync", failed=isinstance(result, JobFailure))
         if isinstance(result, JobFailure):
             self.errors["stock"] = True
-            self.dashboard.s_value.setText(f"<span style='color:{C_ERR}'>Chyba</span>")
-            self.dashboard.s_detail.setText(html.escape(result.message))
+            self._show_stock_result(False, kind == "stock_sync", now_iso(), result.message)
             self.dashboard.add_activity(f"Synchronizácia zásob zlyhala: {result.message}", "error")
             self.notify("Synchronizácia zásob zlyhala", result.message, "error")
             return
         summary: StockSummary = result
         self.errors["stock"] = False
+        self._show_stock_result(True, summary.sent, now_iso(), summary.message)  # aj úspešný test zmaže chybu
         self.dashboard.add_activity(summary.message, "ok")
-        if summary.sent:
-            self.dashboard.s_value.setText(f"{datetime.now():%d.%m.%Y %H:%M}")
-            self.dashboard.s_detail.setText(f"{summary.items} položiek odoslaných za {summary.seconds:.0f} s")
-        else:
+        if not summary.sent:
             QMessageBox.information(self, APP_NAME, summary.message)
+
+    def _show_stock_result(self, ok: bool, sent: bool, ts: str, message: str) -> None:
+        when = fmt_dt(ts)
+        if not ok:
+            value = f"<span style='color:{C_ERR}'>Chyba</span> · {when}"
+        else:
+            value = when if sent else f"Test exportu OK · {when}"
+        self.dashboard.s_value.setText(value)
+        self.dashboard.s_detail.setText(html.escape(message))
+
+    def _warn_bad_path(self) -> None:
+        if self.isVisible():
+            QMessageBox.warning(self, APP_NAME, self.core.path_warning)
+        else:
+            self.notify("Problém s umiestnením programu", self.core.path_warning, "warn")
 
     # ---- aktualizácia
     def check_updates(self, manual: bool = False) -> None:
@@ -3108,15 +3401,11 @@ class MainWindow(QMainWindow):
 
     def _restore_last_results(self) -> None:
         self._show_orders_last()
-        last = self.core.history.last_stock_run()
+        last = self.core.history.last_stock_run(sent_only=False)  # aj test – inak by ostala stará chyba
         if last:
-            if last.get("ok"):
-                self.dashboard.s_value.setText(fmt_dt(last.get("ts")))
-                self.dashboard.s_detail.setText(html.escape(last.get("message") or ""))
-            else:
-                self.dashboard.s_value.setText(f"<span style='color:{C_ERR}'>Chyba</span> · {fmt_dt(last.get('ts'))}")
-                self.dashboard.s_detail.setText(html.escape(last.get("message") or ""))
-                self.errors["stock"] = True
+            self._show_stock_result(bool(last.get("ok")), bool(last.get("sent")), last.get("ts"),
+                                    last.get("message") or "")
+            self.errors["stock"] = not last.get("ok")
 
     # ---- plánovanie
     def _next_time(self, kind: str, failed: bool = False) -> datetime | None:

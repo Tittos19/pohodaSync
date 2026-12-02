@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 2, 0, 0),
-    prodvers=(1, 2, 0, 0),
+    filevers=(1, 2, 2, 0),
+    prodvers=(1, 2, 2, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -14,12 +14,12 @@ VSVersionInfo(
       StringTable('041B04B0', [
         StringStruct('CompanyName', 'Titto'),
         StringStruct('FileDescription', 'PohodaSync by Titto - prepojenie e-shopu s POHODOU'),
-        StringStruct('FileVersion', '1.2.0'),
+        StringStruct('FileVersion', '1.2.2'),
         StringStruct('InternalName', 'PohodaSync'),
         StringStruct('LegalCopyright', '(c) 2026 Titto'),
         StringStruct('OriginalFilename', 'PohodaSync.exe'),
         StringStruct('ProductName', 'PohodaSync by Titto'),
-        StringStruct('ProductVersion', '1.2.0')
+        StringStruct('ProductVersion', '1.2.2')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [0x041B, 1200])])

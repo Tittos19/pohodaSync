@@ -70,6 +70,12 @@ Význam polí:
 odpoveď POHODY na export zásob (`lStk:listStock`, položky `stk:stockHeader` s `stk:code`
 a `stk:count`).
 
+- Export sa robí bez formátovania (`format_output = 0`), aby bol čo najmenší.
+- Ak e-shop prenos preruší alebo vráti `413`, program to skúsi ešte raz ako `multipart/form-data`
+  s rovnakým poľom `xml`. PHP ho číta rovnako (`$_POST['xml']`) a dáta sú asi o 30 % menšie.
+- V Nastaveniach sa dá export obmedziť na zásoby s príznakom **Internet**, alebo použiť **vlastnú
+  požiadavku** (XML súbor pre POHODU, napr. s filtrom podľa skladu).
+
 ## Zostavenie
 
 ```bat

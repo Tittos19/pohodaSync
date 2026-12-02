@@ -10,11 +10,15 @@ FAKE_POHODA_RC     – návratový kód (napr. -6 = databáza nedostupná)
 FAKE_POHODA_SKIP   – "1" = nevytvorí žiadne odpovede
 FAKE_POHODA_INV_NORESP – čísla objednávok, ktorých FAKTÚRU POHODA vôbec nespracuje
                      (ani doklad, ani odpoveď) – ako keby skončila uprostred dávky
+FAKE_POHODA_GLOBAL_ERROR + FAKE_POHODA_LOG_DIR – ako skutočná POHODA, keď nemôže spracovať nič
+                     (napr. treba prevod účtovnej jednotky): žiadne odpovede, kód 0, chyba
+                     v LOG_DIR/xml_err.xml a LOG_DIR/_BatchPh_tmp_<pid>.log
 """
 import configparser
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 SCHEMA_DIR = Path(os.environ.get("POHODA_SCHEMA_DIR",
@@ -63,7 +67,21 @@ def main():
     schema = load_schema()
     log = state.setdefault("calls", [])
     log.append({"user": sys.argv[2], "password": sys.argv[3], "database": cfg["XML"]["database"],
+                "format_output": cfg["XML"].get("format_output"),
                 "files": sorted(p.name for p in req.glob("*.xml"))})
+
+    global_error = os.environ.get("FAKE_POHODA_GLOBAL_ERROR")
+    if global_error:
+        log_dir = Path(os.environ["FAKE_POHODA_LOG_DIR"])
+        (log_dir / "xml_err.xml").write_bytes(
+            (f'<?xml version="1.0" encoding="Windows-1250"?>\n<rsp:responsePack version="2.0" id="" state="error" '
+             f'programVersion="14405.9 (18.11.2026)" note="{esc(global_error)}" xmlns:rsp="{RSP}">'
+             f'</rsp:responsePack>').encode("cp1250"))
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        (log_dir / f"_BatchPh_tmp_{os.getpid()}.log").write_bytes(
+            (f"#_BatchPh_tmp_{os.getpid()}, {stamp}, , , test@PC, [], , 3 - Error\r\n{global_error}\r\n\r\n")
+            .encode("cp1250"))
+        return 0
 
     if os.environ.get("FAKE_POHODA_SKIP") != "1":
         for path in sorted(req.glob("*.xml")):
